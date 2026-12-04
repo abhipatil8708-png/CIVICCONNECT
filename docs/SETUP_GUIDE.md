@@ -72,7 +72,7 @@ CivicConnect includes an offline-resilient local store that runs out of the box.
 ```env
 VITE_SUPABASE_URL=https://xxxxxxxxxxxx.supabase.co
 VITE_SUPABASE_ANON_KEY=eyJh......
-VITE_AI_SERVICE_URL=http://localhost:8000
+VITE_AI_API_URL=http://127.0.0.1:8000
 ```
 4. Restart your Vite dev server:
 ```powershell
@@ -101,13 +101,14 @@ This avoids hardcoding or exposing service-role keys in client applications.
 4. Add environment variables:
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
-   - `VITE_AI_SERVICE_URL`
+   - `VITE_AI_API_URL` (Set to your publicly deployed FastAPI URL, e.g. `https://civicconnect-ai.onrender.com` — **never** `localhost:8000`)
 5. Deploy.
 
 ### 3.2 AI Service (Render / Railway / Fly.io)
-1. Deploy `ai-service/` as a Python web service.
+1. Deploy `ai-service/` as a Python web service (set Python version to `3.11` or `3.12`, not `3.14`).
 2. Build command: `pip install -r requirements.txt`
 3. Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+4. Verify deployment by opening `https://<your-ai-url>/health` and confirming `"status": "healthy"` and `"model_loaded": true`.
 
 ---
 

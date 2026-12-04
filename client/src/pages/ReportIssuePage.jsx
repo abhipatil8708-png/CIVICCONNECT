@@ -1,31 +1,37 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
-import { classifyCivicImage } from '../services/aiService';
-import { 
-  supabase, 
-  isSupabaseConfigured, 
+import { checkAiHealth, classifyCivicImage } from '../services/aiService';
+import {
+  supabase,
+  isSupabaseConfigured,
   saveComplaintForCitizen,
   checkDuplicateComplaints,
   supportParentIssue,
-  DEPARTMENTS
+  getDepartmentForCategory
 } from '../services/supabase';
-import { identifyWardByGPS, getWardByNameOrNumber, SHIVAMOGGA_WARDS_DATA } from '../services/wardData';
+import { identifyWardByGPS, getWardByNameOrNumber } from '../services/wardData';
 import { generateComplaintPDF } from '../services/pdfGenerator';
 import { dispatchCouncillorNotification } from '../services/notificationService';
 import { dispatchCitizenToCouncillorPush } from '../services/fcmDispatchService';
-import { 
-  Camera, 
-  Upload, 
-  MapPin, 
-  BrainCircuit, 
-  Check, 
-  AlertCircle, 
-  CheckCircle2, 
-  Clock, 
-  RefreshCw, 
+import {
+  Camera,
+  Upload,
+  Image as ImageIcon,
+  SwitchCamera,
+  RotateCcw,
+  Trash2,
+  X,
+  MapPin,
+  Crosshair,
+  BrainCircuit,
+  Check,
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  RefreshCw,
   ArrowRight,
   Sparkles,
   Info,
@@ -37,16 +43,43 @@ import {
   Download,
   Phone,
   UserCheck,
-  FileText
+  Wifi,
+  WifiOff,
+  Sliders
 } from 'lucide-react';
 
-const CATEGORIES = [
-  "Road Damage",
-  "Garbage Overflow",
-  "Drainage and Sewage",
-  "Broken Streetlights",
-  "Water Leakage",
-  "Other / Uncertain"
+// Canonical DB values paired with clear citizen-facing category labels
+const CATEGORY_OPTIONS = [
+  {
+    value: "Road Damage",
+    label: "Road Damage / Pothole",
+    knLabel: "ರಸ್ತೆ ಹಾನಿ / ಗುಂಡಿ"
+  },
+  {
+    value: "Garbage Overflow",
+    label: "Garbage / Waste Management",
+    knLabel: "ಕಸ / ತ್ಯಾಜ್ಯ ನಿರ್ವಹಣೆ"
+  },
+  {
+    value: "Water Leakage",
+    label: "Water Leakage",
+    knLabel: "ನೀರಿನ ಸೋರಿಕೆ"
+  },
+  {
+    value: "Drainage and Sewage",
+    label: "Drainage Problems",
+    knLabel: "ಒಳಚರಂಡಿ ಸಮಸ್ಯೆಗಳು"
+  },
+  {
+    value: "Broken Streetlights",
+    label: "Streetlight Problems",
+    knLabel: "ಬೀದಿದೀಪ ಸಮಸ್ಯೆಗಳು"
+  },
+  {
+    value: "Other / Uncertain",
+    label: "Other Civic Issues",
+    knLabel: "ಇತರೆ ನಾಗರಿಕ ಸಮಸ್ಯೆಗಳು"
+  }
 ];
 
 const SHIVAMOGGA_WARDS = [
@@ -64,10 +97,26 @@ const SHIVAMOGGA_WARDS = [
   "Ward 35 - Shimoga Railway Station Road"
 ];
 
+const LOW_CONFIDENCE_PROMPT = "AI could not confidently identify this issue. Please select the category manually.";
+
+const getCategoryDisplayLabel = (canonicalValue, lang = 'en') => {
+  const match = CATEGORY_OPTIONS.find((c) => c.value === canonicalValue);
+  if (!match) return canonicalValue || 'Unknown';
+  return lang === 'kn' ? match.knLabel : match.label;
+};
+
+const readFileAsDataURL = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => resolve(ev.target.result);
+    reader.onerror = (err) => reject(err);
+    reader.readAsDataURL(file);
+  });
+
 export const ReportIssuePage = () => {
   const { user } = useAuth();
   const { success, error, info } = useToast();
-  const { language, t } = useLanguage();
+  const { language } = useLanguage();
   const navigate = useNavigate();
 
   // Form states
@@ -76,23 +125,41 @@ export const ReportIssuePage = () => {
   const [category, setCategory] = useState('');
   const [locationName, setLocationName] = useState('');
   const [selectedWard, setSelectedWard] = useState(SHIVAMOGGA_WARDS[4]);
+  const [detectedWardInfo, setDetectedWardInfo] = useState(() => getWardByNameOrNumber(SHIVAMOGGA_WARDS[4]));
+
+  // Independent Live GPS Location States
   const [latitude, setLatitude] = useState(null);
   const [longitude, setLongitude] = useState(null);
-  const [geoLocating, setGeoLocating] = useState(false);
-  const [detectedWardInfo, setDetectedWardInfo] = useState(() => getWardByNameOrNumber(SHIVAMOGGA_WARDS[4]));
-  
+  const [locationAccuracy, setLocationAccuracy] = useState(null);
+  const [gpsTimestamp, setGpsTimestamp] = useState(null);
+  const [gpsStatus, setGpsStatus] = useState('idle'); // 'idle' | 'detecting' | 'locked' | 'denied' | 'unavailable' | 'timeout' | 'unsupported'
+  const [gpsError, setGpsError] = useState(null);
+
   // Citizen contact details
-  const [citizenMobile, setCitizenMobile] = useState(user?.phone || '+91 98450 12345');
-  const [citizenName, setCitizenName] = useState(user?.full_name || 'Ramesh Gowda');
-  
-  // Image and AI states
+  const [citizenMobile] = useState(user?.phone || '+91 98450 12345');
+  const [citizenName] = useState(user?.full_name || 'Ramesh Gowda');
+
+  // Shared Photo + AI Classification States
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
+  const [imageSource, setImageSource] = useState(null); // 'camera' | 'upload'
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  const [aiHealth, setAiHealth] = useState({ checked: false, online: false, model_loaded: false });
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
   const [aiResult, setAiResult] = useState(null);
   const [aiAccepted, setAiAccepted] = useState(false);
+  const [manualOverrideActive, setManualOverrideActive] = useState(false);
 
-  // Duplicate Detection & Parent Issue states (Phase 4 requirement)
+  // Live Camera States (MediaDevices API)
+  const [cameraMode, setCameraMode] = useState('idle'); // 'idle' | 'starting' | 'streaming' | 'captured' | 'error'
+  const [facingMode, setFacingMode] = useState('environment'); // default rear camera on mobile
+  const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
+  const [cameraError, setCameraError] = useState(null);
+  const [pendingCaptureFile, setPendingCaptureFile] = useState(null);
+  const [pendingCapturePreview, setPendingCapturePreview] = useState(null);
+
+  // Duplicate Detection & Parent Issue states
   const [duplicateCheckResult, setDuplicateCheckResult] = useState(null);
   const [isCheckingDuplicates, setIsCheckingDuplicates] = useState(false);
   const [dismissDuplicateWarning, setDismissDuplicateWarning] = useState(false);
@@ -103,11 +170,153 @@ export const ReportIssuePage = () => {
   const [createdComplaint, setCreatedComplaint] = useState(null);
 
   const fileInputRef = useRef(null);
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const pendingPreviewUrlRef = useRef(null);
 
-  // Department mapping based on selected category
-  const departmentInfo = category && DEPARTMENTS[category] ? DEPARTMENTS[category] : null;
+  // Department mapping using actual getDepartmentForCategory helper
+  const departmentInfo = category ? getDepartmentForCategory(category) : null;
 
-  // Real-time pre-submission duplicate check triggered when title, category, or location changes
+  // ---------------------------------------------------------------------------
+  // Helper: Stop all active camera stream tracks cleanly
+  // ---------------------------------------------------------------------------
+  const stopCameraStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch (_) {}
+      });
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const revokePendingCaptureUrl = useCallback(() => {
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current);
+      pendingPreviewUrlRef.current = null;
+    }
+  }, []);
+
+  // Cleanup camera stream and temporary object URLs on page leave / unmount
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+      revokePendingCaptureUrl();
+    };
+  }, [stopCameraStream, revokePendingCaptureUrl]);
+
+  // Attach active stream once <video> mounts into 'streaming' state
+  useEffect(() => {
+    if (cameraMode === 'streaming' && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch((err) => {
+        console.warn("Video element play warning:", err);
+      });
+    }
+  }, [cameraMode]);
+
+  // ---------------------------------------------------------------------------
+  // AI Service Health Check on Mount
+  // ---------------------------------------------------------------------------
+  const refreshAiHealth = useCallback(async () => {
+    const status = await checkAiHealth();
+    setAiHealth({ checked: true, ...status });
+    return status;
+  }, []);
+
+  useEffect(() => {
+    refreshAiHealth();
+  }, [refreshAiHealth]);
+
+  // ---------------------------------------------------------------------------
+  // Independent Live GPS Location Retrieval (Requested Automatically on Mount)
+  // Never fabricates coordinates if permission is denied or unavailable.
+  // ---------------------------------------------------------------------------
+  const detectCurrentGpsLocation = useCallback(({ isUserRetry = false } = {}) => {
+    if (!navigator.geolocation) {
+      setGpsStatus('unsupported');
+      setGpsError('Geolocation is not supported by your browser. Please select your ward and enter your landmark manually.');
+      if (isUserRetry) error('Geolocation is not supported by your browser.');
+      return;
+    }
+
+    setGpsStatus('detecting');
+    setGpsError(null);
+    if (isUserRetry) {
+      info(language === 'kn' ? 'ನಿಮ್ಮ ಜಿಪಿಎಸ್ ಸ್ಥಳವನ್ನು ಪತ್ತೆ ಮಾಡಲಾಗುತ್ತಿದೆ...' : 'Refreshing your live GPS coordinates...');
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        const accuracy = pos.coords.accuracy ? Math.round(pos.coords.accuracy) : null;
+        const capturedAt = new Date(pos.timestamp || Date.now()).toISOString();
+
+        setLatitude(lat);
+        setLongitude(lng);
+        setLocationAccuracy(accuracy);
+        setGpsTimestamp(capturedAt);
+        setGpsStatus('locked');
+        setGpsError(null);
+
+        const mappedWard = identifyWardByGPS(lat, lng);
+        if (mappedWard) {
+          setDetectedWardInfo(mappedWard);
+          setSelectedWard(mappedWard.ward_name);
+          setLocationName((prev) =>
+            prev.trim() ? prev : `Near ${mappedWard.ward_name.split(' - ')[1]}, Shivamogga`
+          );
+          if (isUserRetry) {
+            success(
+              language === 'kn'
+                ? `ವಾರ್ಡ್ ಪತ್ತೆಯಾಗಿದೆ: ${mappedWard.ward_name}`
+                : `GPS Locked (±${accuracy || '--'}m)! Mapped to ${mappedWard.ward_name}`
+            );
+          }
+        } else if (isUserRetry) {
+          success(`GPS coordinates locked (${lat}, ${lng}).`);
+        }
+      },
+      (err) => {
+        // Strictly DO NOT fabricate coordinates when GPS permission is denied or fails
+        console.warn('GPS location error:', err.code, err.message);
+        if (err.code === 1) {
+          setGpsStatus('denied');
+          setGpsError(
+            'Location permission was denied. Please enable location access in your browser and click "Retry GPS", or select your municipal ward and landmark manually below.'
+          );
+        } else if (err.code === 3) {
+          setGpsStatus('timeout');
+          setGpsError(
+            'GPS signal timed out while acquiring coordinates. Move outdoors or retry GPS, or enter your location manually.'
+          );
+        } else {
+          setGpsStatus('unavailable');
+          setGpsError(
+            'Live GPS position is currently unavailable from your device. You can retry GPS or enter your ward and address manually.'
+          );
+        }
+        if (isUserRetry) {
+          error('Unable to obtain live GPS location. Please allow location permission or enter your address manually.');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+    );
+  }, [error, info, language, success]);
+
+  useEffect(() => {
+    detectCurrentGpsLocation({ isUserRetry: false });
+  }, [detectCurrentGpsLocation]);
+
+  // ---------------------------------------------------------------------------
+  // Real-time Pre-submission Duplicate Check
+  // ---------------------------------------------------------------------------
   useEffect(() => {
     if (!title.trim() && !category) {
       setDuplicateCheckResult(null);
@@ -120,153 +329,369 @@ export const ReportIssuePage = () => {
         const candidate = {
           title: title.trim(),
           description: description.trim(),
-          category: category,
-          latitude: latitude || 13.9299,
-          longitude: longitude || 75.5681
+          category,
+          location_name: `${locationName.trim()} ${selectedWard}`,
+          latitude: latitude ?? null,
+          longitude: longitude ?? null
         };
 
-        const result = checkDuplicateComplaints(candidate);
-        setDuplicateCheckResult(result);
-        if (result.is_duplicate) {
+        const rawMatches = checkDuplicateComplaints(candidate);
+        if (Array.isArray(rawMatches) && rawMatches.length > 0) {
+          const top = rawMatches[0];
+          const matchedParent = top.parentIssue
+            ? {
+                ...top.parentIssue,
+                issue_number: top.parentIssue.issue_code || top.complaint.complaint_number,
+                description: top.complaint.description,
+                supports_count: top.parentIssue.supporters_count || top.complaint.supports_count || 1
+              }
+            : {
+                issue_number: top.complaint.complaint_number,
+                title: top.complaint.title,
+                description: top.complaint.description,
+                status: top.complaint.status,
+                location_name: top.complaint.location_name,
+                supports_count: top.complaint.supports_count || 1
+              };
+
+          setDuplicateCheckResult({
+            is_duplicate: true,
+            match_percentage: top.matchScore,
+            distance_meters: top.distanceMeters,
+            explanation: top.reasons?.join(' • ') || 'Similar active grievance recorded nearby.',
+            matched_parent_issue: matchedParent
+          });
           setDismissDuplicateWarning(false);
+        } else {
+          setDuplicateCheckResult(null);
         }
       } catch (err) {
-        console.error("Duplicate check error:", err);
+        console.error('Duplicate check error:', err);
       } finally {
         setIsCheckingDuplicates(false);
       }
     }, 600);
 
     return () => clearTimeout(timer);
-  }, [title, description, category, latitude, longitude]);
+  }, [title, description, category, locationName, selectedWard, latitude, longitude]);
 
-  // Handle GPS location detection & automated ward mapping
-  const handleDetectLocation = () => {
-    if (!navigator.geolocation) {
-      error("Geolocation is not supported by your browser.");
-      return;
-    }
-    setGeoLocating(true);
-    info(language === 'kn' ? "ನಿಮ್ಮ ಜಿಪಿಎಸ್ ಸ್ಥಳವನ್ನು ಪತ್ತೆ ಮಾಡಲಾಗುತ್ತಿದೆ..." : "Detecting GPS coordinates & identifying your municipal ward...");
-
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        setLatitude(lat);
-        setLongitude(lng);
-        setGeoLocating(false);
-
-        // Map to exact Shivamogga Municipal Ward
-        const mappedWard = identifyWardByGPS(lat, lng);
-        if (mappedWard) {
-          setDetectedWardInfo(mappedWard);
-          setSelectedWard(mappedWard.ward_name);
-          success(language === 'kn' 
-            ? `ವಾರ್ಡ್ ಪತ್ತೆಯಾಗಿದೆ: ${mappedWard.ward_name}` 
-            : `GPS Locked! Mapped to ${mappedWard.ward_name} (Representative: ${mappedWard.councillor.name})`);
-        } else {
-          success("GPS location locked successfully!");
-        }
-
-        if (!locationName && mappedWard) {
-          setLocationName(`Near ${mappedWard.ward_name.split(' - ')[1]}, Shivamogga`);
-        }
-      },
-      (err) => {
-        setGeoLocating(false);
-        console.warn("GPS lookup denied or unavailable:", err.message);
-        // Fallback default coordinates for Shivamogga city center (Ward 12 Ashoka Circle)
-        const defaultLat = 13.9299;
-        const defaultLng = 75.5681;
-        setLatitude(defaultLat);
-        setLongitude(defaultLng);
-        const defaultWard = identifyWardByGPS(defaultLat, defaultLng);
-        if (defaultWard) {
-          setDetectedWardInfo(defaultWard);
-          setSelectedWard(defaultWard.ward_name);
-        }
-        info("GPS permission denied. Set default Shivamogga City coordinates (Ashoka Circle Ward 12).");
-      },
-      { timeout: 10000, enableHighAccuracy: true }
-    );
-  };
-
-  // Sync ward councillor info if citizen manually selects a ward
+  // Sync ward councillor info if citizen manually selects a ward (no coordinate fabrication)
   const handleWardSelectChange = (wardName) => {
     setSelectedWard(wardName);
     const matched = getWardByNameOrNumber(wardName);
     if (matched) {
       setDetectedWardInfo(matched);
-      if (matched.center && (!latitude || !longitude)) {
-        setLatitude(matched.center.lat);
-        setLongitude(matched.center.lng);
-      }
     }
   };
 
-  // Handle Image Selection and Trigger AI Image Classification
-  const handleImageChange = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // ---------------------------------------------------------------------------
+  // Shared AI Classification Pipeline (Used identically by Live Camera & File Upload)
+  // ---------------------------------------------------------------------------
+  const runAiClassification = useCallback(async (fileToClassify) => {
+    if (!fileToClassify) return;
 
-    // Validate type
-    const validFormats = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
-    if (!validFormats.includes(file.type)) {
-      error("Unsupported file format. Please upload JPEG, PNG, or WebP images.");
-      return;
-    }
+    setAiAnalyzing(true);
+    setAiResult(null);
+    setAiAccepted(false);
+    setManualOverrideActive(false);
 
-    // Validate size (max 8MB)
-    if (file.size > 8 * 1024 * 1024) {
-      error("Image file is too large. Maximum allowed size is 8MB.");
-      return;
-    }
+    try {
+      const result = await classifyCivicImage(fileToClassify);
+      setAiAnalyzing(false);
 
-    setImageFile(file);
+      if (result.success && result.predicted_category) {
+        setAiResult(result);
+        setAiHealth((prev) => ({ ...prev, checked: true, online: true, model_loaded: true }));
 
-    // Create preview
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      setImagePreview(event.target.result);
-      
-      // Automatically trigger AI classification
-      setAiAnalyzing(true);
-      setAiResult(null);
-      setAiAccepted(false);
-
-      try {
-        const result = await classifyCivicImage(file);
-        setAiAnalyzing(false);
-        if (result.success && result.predicted_category) {
-          setAiResult(result);
+        if (result.uncertain || result.classification_status !== 'confident') {
+          // Low confidence: do NOT force an uncertain guess as accepted; prompt citizen clearly
+          setAiAccepted(false);
+          info(result.uncertainty_message || LOW_CONFIDENCE_PROMPT);
+        } else {
+          // Confident prediction: populate suggestion & allow citizen manual override anytime
           setCategory(result.predicted_category);
           setAiAccepted(true);
-          if (result.uncertain || result.predicted_category === "Other / Uncertain") {
-            info(result.uncertainty_message || "Visual analysis suggests this image may be non-civic or uncertain. Marked as Other / Uncertain.");
-          } else {
-            success(`AI Detected: ${result.predicted_category} (${Math.round(result.confidence * 100)}% confidence)`);
-          }
-        } else if (result.offline) {
-          setAiResult({
-            offline: true,
-            message: "AI service is offline. Please select category manually."
-          });
-          info("AI service is offline. You can select the category manually below.");
+          const displayCat = getCategoryDisplayLabel(result.predicted_category, language);
+          success(`AI Detected: ${displayCat} (${result.confidence_percent}% confidence)`);
         }
-      } catch (err) {
-        setAiAnalyzing(false);
-        console.error("AI Analysis error:", err);
+      } else {
+        // Explicit error or offline handling - NEVER return a fabricated category
+        setAiResult({
+          error: true,
+          offline: Boolean(result.offline),
+          timedOut: Boolean(result.timedOut),
+          message: result.message || 'AI image classification failed. Please select the category manually.'
+        });
+        if (result.offline) {
+          setAiHealth((prev) => ({ ...prev, checked: true, online: false, model_loaded: false }));
+        }
+        error(result.message || 'AI image classification failed. Please select the category manually.');
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      setAiAnalyzing(false);
+      console.error('AI analysis exception:', err);
+      setAiResult({
+        error: true,
+        offline: false,
+        message: 'Unexpected error communicating with the AI vision service. Please select the category manually.'
+      });
+      error('Unexpected error during AI image analysis.');
+    }
+  }, [error, info, language, success]);
+
+  // Common commit handler when an image comes from EITHER Choose Photo OR Live Camera ("Use This Photo")
+  const commitPhotoToForm = useCallback(async (file, previewDataUrl, sourceType) => {
+    setImageFile(file);
+    setImagePreview(previewDataUrl);
+    setImageSource(sourceType);
+    await runAiClassification(file);
+  }, [runAiClassification]);
+
+  // ---------------------------------------------------------------------------
+  // OPTION A: Live Camera Flow (MediaDevices API + Canvas Capture)
+  // ---------------------------------------------------------------------------
+  const startCameraStream = useCallback(async (requestedFacing = facingMode) => {
+    stopCameraStream();
+    revokePendingCaptureUrl();
+    setPendingCaptureFile(null);
+    setPendingCapturePreview(null);
+    setCameraError(null);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraMode('error');
+      setCameraError({
+        code: 'UNSUPPORTED',
+        message: 'Live camera access is unavailable in this browser or requires a secure HTTPS / localhost context. Please use "Choose Photo" instead.'
+      });
+      return;
+    }
+
+    setCameraMode('starting');
+
+    try {
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: requestedFacing },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          },
+          audio: false
+        });
+      } catch (constraintErr) {
+        // Fallback if specific facingMode constraint isn't supported (e.g., some desktop webcams)
+        if (constraintErr.name === 'OverconstrainedError' || constraintErr.name === 'ConstraintNotSatisfiedError') {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false
+          });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      streamRef.current = stream;
+      setFacingMode(requestedFacing);
+      setCameraMode('streaming');
+
+      // Check how many video input cameras are available for switching
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+        setHasMultipleCameras(videoInputs.length > 1);
+      } catch (_) {
+        setHasMultipleCameras(false);
+      }
+    } catch (err) {
+      console.error('Camera permission/open error:', err.name, err.message);
+      stopCameraStream();
+      setCameraMode('error');
+
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        setCameraError({
+          code: 'PERMISSION_DENIED',
+          message: 'Camera permission was denied. Please allow camera access in your browser permissions and click "Retry Camera", or upload an image using "Choose Photo".'
+        });
+        error('Camera permission denied.');
+      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+        setCameraError({
+          code: 'NO_CAMERA',
+          message: 'No camera device was detected on your device. Please connect a camera or use "Choose Photo".'
+        });
+        error('No camera device found.');
+      } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+        setCameraError({
+          code: 'CAMERA_BUSY',
+          message: 'Your camera is currently in use by another application or browser tab. Close the other application and try again.'
+        });
+        error('Camera is currently busy.');
+      } else {
+        setCameraError({
+          code: 'UNKNOWN',
+          message: `Unable to start camera (${err.message || err.name}). You can retry or use "Choose Photo".`
+        });
+      }
+    }
+  }, [error, facingMode, revokePendingCaptureUrl, stopCameraStream]);
+
+  const handleOpenLiveCamera = () => {
+    startCameraStream('environment');
+  };
+
+  const handleSwitchCamera = () => {
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
+    startCameraStream(nextFacing);
+  };
+
+  const handleCloseCamera = () => {
+    stopCameraStream();
+    revokePendingCaptureUrl();
+    setPendingCaptureFile(null);
+    setPendingCapturePreview(null);
+    setCameraError(null);
+    setCameraMode('idle');
+  };
+
+  const handleCapturePhoto = () => {
+    const videoEl = videoRef.current;
+    const canvasEl = canvasRef.current;
+    if (!videoEl || !canvasEl || !videoEl.videoWidth || !videoEl.videoHeight) {
+      error('Camera frame is not ready yet. Please wait a moment and try capturing again.');
+      return;
+    }
+
+    canvasEl.width = videoEl.videoWidth;
+    canvasEl.height = videoEl.videoHeight;
+    const ctx = canvasEl.getContext('2d');
+    ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+
+    canvasEl.toBlob(
+      (blob) => {
+        if (!blob) {
+          error('Failed to capture image from camera canvas.');
+          return;
+        }
+        const capturedFile = new File(
+          [blob],
+          `civic-camera-${Date.now()}.jpg`,
+          { type: 'image/jpeg', lastModified: Date.now() }
+        );
+
+        revokePendingCaptureUrl();
+        const objectUrl = URL.createObjectURL(blob);
+        pendingPreviewUrlRef.current = objectUrl;
+
+        setPendingCaptureFile(capturedFile);
+        setPendingCapturePreview(objectUrl);
+        stopCameraStream();
+        setCameraMode('captured');
+      },
+      'image/jpeg',
+      0.92
+    );
+  };
+
+  const handleRetakePhoto = () => {
+    revokePendingCaptureUrl();
+    setPendingCaptureFile(null);
+    setPendingCapturePreview(null);
+    startCameraStream(facingMode);
+  };
+
+  const handleUseCapturedPhoto = async () => {
+    if (!pendingCaptureFile) return;
+
+    const chosenFile = pendingCaptureFile;
+    let persistentPreview = pendingCapturePreview;
+    try {
+      persistentPreview = await readFileAsDataURL(chosenFile);
+    } catch (_) {}
+
+    stopCameraStream();
+    revokePendingCaptureUrl();
+    setPendingCaptureFile(null);
+    setPendingCapturePreview(null);
+    setCameraMode('idle');
+
+    await commitPhotoToForm(chosenFile, persistentPreview, 'camera');
+  };
+
+  // ---------------------------------------------------------------------------
+  // OPTION B: Choose Existing Photo (File Upload / Gallery / Drag-and-Drop)
+  // ---------------------------------------------------------------------------
+  const processUploadedFile = async (file) => {
+    if (!file) return;
+
+    const validFormats = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg', 'image/bmp'];
+    if (file.type && !validFormats.includes(file.type.toLowerCase()) && !file.type.startsWith('image/')) {
+      error('Unsupported file format. Please select a JPEG, PNG, or WebP photograph.');
+      return;
+    }
+
+    if (file.size > 8 * 1024 * 1024) {
+      error('Image file is too large. Maximum allowed size is 8MB.');
+      return;
+    }
+
+    // Stop live camera if open
+    if (cameraMode !== 'idle') {
+      handleCloseCamera();
+    }
+
+    try {
+      const dataUrl = await readFileAsDataURL(file);
+      await commitPhotoToForm(file, dataUrl, 'upload');
+    } catch (err) {
+      console.error('File read error:', err);
+      error('Could not read the selected image file.');
+    }
+  };
+
+  const handleImageInputChange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // Allow re-selecting the same filename cleanly
+    if (file) {
+      await processUploadedFile(file);
+    }
+  };
+
+  const handleDropPhoto = async (e) => {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) {
+      await processUploadedFile(file);
+    }
+  };
+
+  const handleRemovePhoto = () => {
+    setImageFile(null);
+    setImagePreview(null);
+    setImageSource(null);
+    setAiResult(null);
+    setAiAccepted(false);
+    setManualOverrideActive(false);
+  };
+
+  // Category selection / manual correction handler
+  const handleManualCategorySelect = (selectedValue) => {
+    setCategory(selectedValue);
+    if (aiResult?.success && aiResult.predicted_category && selectedValue !== aiResult.predicted_category) {
+      setManualOverrideActive(true);
+      setAiAccepted(false);
+    } else if (aiResult?.success && selectedValue === aiResult.predicted_category) {
+      setManualOverrideActive(false);
+      setAiAccepted(true);
+    }
   };
 
   const handleConfirmAiCategory = () => {
     if (aiResult?.predicted_category) {
       setCategory(aiResult.predicted_category);
       setAiAccepted(true);
-      success(`Confirmed category: ${aiResult.predicted_category}`);
+      setManualOverrideActive(false);
+      success(`Confirmed category: ${getCategoryDisplayLabel(aiResult.predicted_category, language)}`);
     }
   };
 
@@ -274,18 +699,16 @@ export const ReportIssuePage = () => {
   const handleSupportExistingIssue = (parentIssueNumber) => {
     setSupportingIssue(true);
     const userId = user?.id || (user?.email ? `citizen-${user.email.replace(/[^a-zA-Z0-9]/g, '_')}` : "demo-citizen-id-1");
-    
+
     try {
       const res = supportParentIssue(parentIssueNumber, userId);
       if (res.already_supported) {
         info(language === 'kn' ? "ನೀವು ಈಗಾಗಲೇ ಈ ಸಮಸ್ಯೆಯನ್ನು ಬೆಂಬಲಿಸಿದ್ದೀರಿ." : "You have already endorsed/supported this issue.");
       } else {
-        success(language === 'kn' 
-          ? `ಸಮಸ್ಯೆ ${parentIssueNumber} ಗೆ ನಿಮ್ಮ ಬೆಂಬಲವನ್ನು ಯಶಸ್ವಿಯಾಗಿ ದಾಖಲಿಸಲಾಗಿದೆ! (ಒಟ್ಟು: ${res.supports_count})` 
+        success(language === 'kn'
+          ? `ಸಮಸ್ಯೆ ${parentIssueNumber} ಗೆ ನಿಮ್ಮ ಬೆಂಬಲವನ್ನು ಯಶಸ್ವಿಯಾಗಿ ದಾಖಲಿಸಲಾಗಿದೆ! (ಒಟ್ಟು: ${res.supports_count})`
           : `Successfully endorsed issue ${parentIssueNumber}! Total citizen endorsements: ${res.supports_count}`);
       }
-      
-      // Navigate to tracking page with the parent issue reference
       navigate(`/track?ref=${encodeURIComponent(parentIssueNumber)}`);
     } catch (err) {
       error("Failed to endorse issue: " + err.message);
@@ -294,6 +717,9 @@ export const ReportIssuePage = () => {
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // Final Submission (Supabase Storage + Database or Isolated Local Store)
+  // ---------------------------------------------------------------------------
   const handleSubmit = async (e) => {
     e.preventDefault();
 
@@ -322,80 +748,128 @@ export const ReportIssuePage = () => {
 
     try {
       const generatedRef = `CC-SHIV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-      let finalImageUrl = imagePreview || "https://images.unsplash.com/photo-1515162816999-a0c47dc192f7?auto=format&fit=crop&w=800&q=80";
+      const submissionTimestamp = new Date().toISOString();
+      let finalImageUrl = imagePreview || null;
 
-      // Match parent issue if duplicate detected
       const matchedParentId = duplicateCheckResult?.is_duplicate && duplicateCheckResult?.matched_parent_issue
         ? duplicateCheckResult.matched_parent_issue.issue_number
         : null;
 
-      // 1. If Supabase is connected, upload image to Supabase Storage and insert row
+      const aiPredicted = aiResult?.success ? aiResult.predicted_category : null;
+      const aiConf = aiResult?.success && typeof aiResult.confidence === 'number' ? aiResult.confidence : null;
+      const aiStatus = aiResult?.success ? aiResult.classification_status : (aiResult?.offline ? 'offline' : null);
+      const isCorrected = Boolean(aiPredicted && category !== aiPredicted);
+
+      // 1. Supabase Cloud Path
       if (isSupabaseConfigured && supabase) {
         if (imageFile) {
-          const fileExt = imageFile.name.split('.').pop();
+          const extFromName = imageFile.name?.split('.').pop();
+          const fileExt = extFromName && extFromName.length <= 5 ? extFromName : 'jpg';
           const fileName = `${generatedRef}-${Date.now()}.${fileExt}`;
           const { error: uploadError } = await supabase.storage
             .from('complaint-images')
-            .upload(fileName, imageFile);
+            .upload(fileName, imageFile, {
+              contentType: imageFile.type || 'image/jpeg',
+              upsert: false
+            });
 
-          if (!uploadError) {
-            const { data: publicUrlData } = supabase.storage
-              .from('complaint-images')
-              .getPublicUrl(fileName);
-            finalImageUrl = publicUrlData.publicUrl;
+          if (uploadError) {
+            console.error('Supabase Storage upload error:', uploadError);
+            throw new Error(`Photo upload failed: ${uploadError.message}`);
           }
+
+          const { data: publicUrlData } = supabase.storage
+            .from('complaint-images')
+            .getPublicUrl(fileName);
+          finalImageUrl = publicUrlData.publicUrl;
         }
 
-        const { data, error: insertError } = await supabase
+        const corePayload = {
+          complaint_number: generatedRef,
+          citizen_id: safeCitizenId,
+          title: title.trim(),
+          description: description.trim(),
+          category,
+          image_url: finalImageUrl,
+          location_name: `${locationName.trim()}, ${selectedWard}`,
+          latitude: latitude ?? null,
+          longitude: longitude ?? null,
+          status: 'Pending',
+          ai_predicted_category: aiPredicted,
+          ai_confidence: aiConf,
+          parent_issue_id: matchedParentId,
+          department: departmentInfo?.name || "Shivamogga City Municipal Corporation"
+        };
+
+        const extendedPayload = {
+          ...corePayload,
+          location_accuracy: locationAccuracy ?? null,
+          gps_captured_at: gpsTimestamp ?? null,
+          image_source: imageSource || 'upload',
+          ai_classification_status: aiStatus,
+          is_category_corrected: isCorrected
+        };
+
+        let insertRes = await supabase
           .from('complaints')
-          .insert([
-            {
-              complaint_number: generatedRef,
-              citizen_id: safeCitizenId,
-              title: title.trim(),
-              description: description.trim(),
-              category,
-              image_url: finalImageUrl,
-              location_name: `${locationName.trim()}, ${selectedWard}`,
-              latitude: latitude || 13.9299,
-              longitude: longitude || 75.5681,
-              status: 'Pending',
-              ai_predicted_category: aiResult?.predicted_category || category,
-              ai_confidence: aiResult?.confidence || 0.85,
-              parent_issue_id: matchedParentId,
-              department: departmentInfo?.name || "Shivamogga City Municipal Corporation"
-            }
-          ])
+          .insert([extendedPayload])
           .select()
           .single();
 
-        if (insertError) throw insertError;
+        // Graceful fallback if optional migration columns haven't been added to live Supabase DB yet
+        if (insertRes.error && (insertRes.error.code === 'PGRST204' || insertRes.error.message?.includes('column'))) {
+          console.warn('Extended columns missing in Supabase complaints table; retrying with core schema columns.');
+          insertRes = await supabase
+            .from('complaints')
+            .insert([corePayload])
+            .select()
+            .single();
+        }
+
+        if (insertRes.error) throw insertRes.error;
+        const data = insertRes.data;
 
         setCreatedComplaint({
           id: data?.id,
           complaint_number: generatedRef,
-          title,
+          title: title.trim(),
+          description: description.trim(),
           category,
           status: 'Pending',
-          location: `${locationName}, ${selectedWard}`,
+          citizen_name: safeCitizenName,
+          citizen_mobile: citizenMobile,
+          image_url: finalImageUrl,
+          image_source: imageSource,
+          location: `${locationName.trim()}, ${selectedWard}`,
+          location_name: `${locationName.trim()}, ${selectedWard}`,
+          ward_name: selectedWard,
+          councillor_name: detectedWardInfo?.councillor?.name || "Ward Representative",
+          latitude: latitude ?? null,
+          longitude: longitude ?? null,
+          location_accuracy: locationAccuracy ?? null,
+          gps_captured_at: gpsTimestamp ?? null,
+          ai_predicted_category: aiPredicted,
+          ai_confidence: aiConf,
+          is_category_corrected: isCorrected,
+          sla_hours: departmentInfo?.slaHours || 48,
           parent_issue_id: matchedParentId,
           department: departmentInfo?.name || "Shivamogga City Municipal Corporation",
-          ward_number: detectedWardInfo?.ward_number || 12
+          ward_number: detectedWardInfo?.ward_number || 12,
+          created_at: data?.created_at || submissionTimestamp
         });
 
-        // Trigger real-time mobile push notification to Ward Councillor
         dispatchCitizenToCouncillorPush({
           id: data?.id,
           complaint_number: generatedRef,
-          title,
+          title: title.trim(),
           category,
-          location_name: `${locationName}, ${selectedWard}`,
+          location_name: `${locationName.trim()}, ${selectedWard}`,
           ward_number: detectedWardInfo?.ward_number || 12
         }, detectedWardInfo, departmentInfo);
 
-        success("Grievance registered in Shivamogga Municipal Portal!");
+        success("Grievance and evidence saved to Shivamogga Municipal Portal!");
       } else {
-        // 2. Local resilient store with strictly isolated citizen ownership
+        // 2. Local Resilient Store
         const newComplaint = {
           id: `shiv-cmp-${Date.now()}`,
           complaint_number: generatedRef,
@@ -407,27 +881,32 @@ export const ReportIssuePage = () => {
           description: description.trim(),
           category,
           image_url: finalImageUrl,
+          image_source: imageSource || 'upload',
           location_name: `${locationName.trim()}, ${selectedWard}`,
           ward_name: selectedWard,
           ward_number: detectedWardInfo?.ward_number || 12,
           councillor_name: detectedWardInfo?.councillor?.name || "Sri H. C. Yogesh",
-          latitude: latitude || 13.9299,
-          longitude: longitude || 75.5681,
+          latitude: latitude ?? null,
+          longitude: longitude ?? null,
+          location_accuracy: locationAccuracy ?? null,
+          gps_captured_at: gpsTimestamp ?? null,
           status: "Pending",
-          ai_predicted_category: aiResult?.predicted_category || category,
-          ai_confidence: aiResult?.confidence || 0.88,
+          ai_predicted_category: aiPredicted,
+          ai_confidence: aiConf,
+          ai_classification_status: aiStatus,
+          is_category_corrected: isCorrected,
           parent_issue_id: matchedParentId,
           department: departmentInfo?.name || "Shivamogga City Municipal Corporation",
-          sla_hours: departmentInfo?.slaHours || departmentInfo?.sla_hours || 48,
+          sla_hours: departmentInfo?.slaHours || 48,
           admin_remarks: "Complaint received. Ward Councillor and Nodal Officer notified.",
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
+          created_at: submissionTimestamp,
+          updated_at: submissionTimestamp,
           history: [
             {
               previous_status: null,
               new_status: "Pending",
-              remarks: `Complaint registered with AI categorization (${category}) & auto-dispatched to ${detectedWardInfo?.councillor?.name || 'Ward Councillor'} & ${departmentInfo?.name || 'Municipal Works'}.`,
-              updated_at: new Date().toISOString()
+              remarks: `Complaint registered (${category})${isCorrected ? ` [manually corrected from AI: ${aiPredicted}]` : ''} & auto-dispatched to ${detectedWardInfo?.councillor?.name || 'Ward Councillor'} & ${departmentInfo?.name || 'Municipal Works'}.`,
+              updated_at: submissionTimestamp
             }
           ]
         };
@@ -435,7 +914,6 @@ export const ReportIssuePage = () => {
         saveComplaintForCitizen(newComplaint);
         setCreatedComplaint(newComplaint);
 
-        // Real-time automatic councillor & department notification dispatch (In-App + FCM Push)
         dispatchCouncillorNotification(newComplaint, detectedWardInfo, departmentInfo);
         dispatchCitizenToCouncillorPush(newComplaint, detectedWardInfo, departmentInfo);
 
@@ -451,7 +929,10 @@ export const ReportIssuePage = () => {
 
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
-      {/* Success Modal / Banner */}
+      {/* Hidden canvas for camera capture */}
+      <canvas ref={canvasRef} className="hidden" />
+
+      {/* Confirmation Screen */}
       {createdComplaint ? (
         <div className="bg-white rounded-3xl p-8 sm:p-10 shadow-xl border border-gray-200 text-center space-y-6 animate-in fade-in zoom-in-95 duration-200">
           <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 mx-auto flex items-center justify-center border-2 border-emerald-400">
@@ -473,6 +954,35 @@ export const ReportIssuePage = () => {
             </p>
           </div>
 
+          {/* Evidence & GPS Verification Summary */}
+          {(createdComplaint.image_url || createdComplaint.latitude) && (
+            <div className="max-w-md mx-auto flex flex-col sm:flex-row items-center gap-4 bg-gray-50 p-4 rounded-2xl border border-gray-200 text-left">
+              {createdComplaint.image_url && (
+                <img
+                  src={createdComplaint.image_url}
+                  alt="Submitted grievance evidence"
+                  className="w-20 h-20 rounded-xl object-cover border border-gray-300 shrink-0"
+                />
+              )}
+              <div className="text-xs space-y-1 text-gray-700">
+                <p className="font-bold text-gov-navy">
+                  Category: {getCategoryDisplayLabel(createdComplaint.category, language)}
+                </p>
+                {createdComplaint.latitude && createdComplaint.longitude ? (
+                  <p className="text-[11px] text-emerald-700 font-semibold">
+                    GPS Locked: {createdComplaint.latitude}° N, {createdComplaint.longitude}° E
+                    {createdComplaint.location_accuracy ? ` (±${createdComplaint.location_accuracy}m)` : ''}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-gray-500">Manual Ward & Landmark Address Recorded</p>
+                )}
+                <p className="text-[11px] text-gray-500">
+                  Source: {createdComplaint.image_source === 'camera' ? 'Live Camera Capture' : 'Uploaded Photo'}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Reference Card with PDF Download Button */}
           <div className="max-w-md mx-auto bg-gov-gray-bg border-2 border-karnataka-gold/60 rounded-2xl p-5 space-y-3 shadow-inner">
             <p className="text-xs text-gray-500 font-bold uppercase tracking-wider">
@@ -487,8 +997,7 @@ export const ReportIssuePage = () => {
                 <span className="font-mono font-bold text-gov-red">{createdComplaint.parent_issue_id}</span>
               </div>
             )}
-            
-            {/* Prominent Download Complaint Acknowledgement PDF Button */}
+
             <div className="pt-2 border-t border-gray-200">
               <button
                 type="button"
@@ -519,9 +1028,13 @@ export const ReportIssuePage = () => {
                 setCreatedComplaint(null);
                 setTitle('');
                 setDescription('');
+                setCategory('');
                 setImageFile(null);
                 setImagePreview(null);
+                setImageSource(null);
                 setAiResult(null);
+                setAiAccepted(false);
+                setManualOverrideActive(false);
                 setDuplicateCheckResult(null);
               }}
               className="px-6 py-3 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-800 font-semibold text-sm transition"
@@ -546,117 +1059,382 @@ export const ReportIssuePage = () => {
             </h1>
             <p className="text-sm text-gray-600 mt-1">
               {language === 'kn'
-                ? 'ಸಮಸ್ಯೆಯ ವಿವರ ಮತ್ತು ಛಾಯಾಚಿತ್ರವನ್ನು ಒದಗಿಸಿ. ನಮ್ಮ ಎಐ ವ್ಯವಸ್ಥೆಯು ಸರಿಯಾದ ಇಲಾಖೆಗೆ ತಕ್ಷಣ ವರ್ಗಾಯಿಸುತ್ತದೆ.'
-                : 'Provide issue details and a photo. Pretrained CLIP AI categorizes the grievance, and multi-signal detection checks for existing reports.'}
+                ? 'ಲೈವ್ ಕ್ಯಾಮೆರಾ ಅಥವಾ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮೂಲಕ ಸಮಸ್ಯೆಯ ಚಿತ್ರ ನೀಡಿ. CLIP ViT-B/32 ಎಐ ತಕ್ಷಣ ವರ್ಗೀಕರಿಸುತ್ತದೆ.'
+                : 'Capture a live camera photo or upload from your device. CLIP ViT-B/32 AI analyzes the image, and GPS tags your municipal ward.'}
             </p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-8">
-            
-            {/* Section 1: Photo Upload with AI Categorization */}
+
+            {/* =============================================================== */}
+            {/* SECTION 1: LIVE CAMERA & CHOOSE PHOTO + CLIP AI CLASSIFICATION */}
+            {/* =============================================================== */}
             <div className="bg-white rounded-2xl p-6 sm:p-7 border border-gray-200 shadow-sm space-y-5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h3 className="text-base font-bold text-gov-navy flex items-center gap-2">
                     <Camera className="w-5 h-5 text-gov-red" />
-                    <span>{language === 'kn' ? 'ಸಮಸ್ಯೆಯ ಛಾಯಾಚಿತ್ರ ಅಪ್‌ಲೋಡ್' : 'Upload Issue Photograph'}</span>
+                    <span>{language === 'kn' ? 'ಸಮಸ್ಯೆಯ ಛಾಯಾಚಿತ್ರ (ಕ್ಯಾಮೆರಾ / ಅಪ್‌ಲೋಡ್)' : 'Capture or Upload Issue Photograph'}</span>
                   </h3>
-                  <p className="text-xs text-gray-500 mt-0.5">JPEG, PNG, or WebP up to 8MB.</p>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    JPEG, PNG, or WebP up to 8MB. Both options run genuine CLIP ViT-B/32 classification.
+                  </p>
                 </div>
-                <span className="text-[11px] font-semibold text-gov-red bg-red-50 border border-red-200 px-2 py-0.5 rounded">
-                  * {language === 'kn' ? 'ಶಿಫಾರಸು ಮಾಡಲಾಗಿದೆ' : 'Recommended'}
-                </span>
+
+                {/* Live AI Engine Health Pill */}
+                <button
+                  type="button"
+                  onClick={refreshAiHealth}
+                  title="Check AI Vision Service Health (/health)"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border transition self-start sm:self-auto ${
+                    aiHealth.online && aiHealth.model_loaded
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                      : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  {aiHealth.online && aiHealth.model_loaded ? (
+                    <>
+                      <Wifi className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>AI Ready (CLIP ViT-B/32)</span>
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="w-3.5 h-3.5 text-amber-600" />
+                      <span>{aiHealth.checked ? 'AI Service Offline (Click to Retry)' : 'Checking AI Engine...'}</span>
+                    </>
+                  )}
+                </button>
               </div>
 
-              {/* Upload Dropzone */}
-              <div 
-                onClick={() => fileInputRef.current?.click()}
-                className={`border-2 border-dashed rounded-2xl p-6 sm:p-8 text-center cursor-pointer transition-all ${
-                  imagePreview 
-                    ? 'border-gov-navy bg-blue-50/20' 
-                    : 'border-gray-300 hover:border-gov-navy bg-gray-50/50 hover:bg-gray-100/50'
-                }`}
-              >
-                <input
-                  type="file"
-                  ref={fileInputRef}
-                  onChange={handleImageChange}
-                  accept="image/jpeg,image/png,image/webp"
-                  className="hidden"
-                />
+              {/* Hidden File Input for Option B */}
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleImageInputChange}
+                accept="image/jpeg,image/png,image/webp,image/jpg"
+                className="hidden"
+              />
 
-                {imagePreview ? (
-                  <div className="space-y-4">
-                    <div className="relative inline-block">
-                      <img 
-                        src={imagePreview} 
-                        alt="Preview" 
-                        className="max-h-64 rounded-xl object-contain shadow-md mx-auto border border-gray-200" 
-                      />
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          fileInputRef.current?.click();
-                        }}
-                        className="absolute bottom-2 right-2 bg-gov-navy/90 hover:bg-gov-navy text-white text-xs px-3 py-1.5 rounded-lg shadow font-medium flex items-center gap-1.5 backdrop-blur"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>{language === 'kn' ? 'ಚಿತ್ರ ಬದಲಾಯಿಸಿ' : 'Change Photo'}</span>
-                      </button>
-                    </div>
-                    <p className="text-xs text-gray-500 font-medium">{imageFile?.name}</p>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="w-14 h-14 rounded-2xl bg-blue-50 text-gov-navy mx-auto flex items-center justify-center border border-blue-200">
-                      <Upload className="w-7 h-7 text-gov-navy" />
+              {/* Two Attractive Option Cards: Live Camera & Choose Photo */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* CARD 1: LIVE CAMERA */}
+                <div className="rounded-2xl border-2 border-gov-navy/15 bg-gradient-to-br from-slate-50 via-blue-50/40 to-white p-5 flex flex-col justify-between gap-4 hover:border-gov-navy/40 hover:shadow-md transition-all">
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-12 h-12 rounded-2xl bg-gov-navy text-karnataka-gold flex items-center justify-center shrink-0 shadow-sm">
+                      <Camera className="w-6 h-6" />
                     </div>
                     <div>
-                      <p className="text-sm font-bold text-gray-700">
-                        {language === 'kn' ? 'ಫೋಟೋ ಆಯ್ಕೆ ಮಾಡಲು ಇಲ್ಲಿ ಕ್ಲಿಕ್ ಮಾಡಿ' : 'Click or drag a photo here to upload'}
-                      </p>
-                      <p className="text-xs text-gray-400 mt-1">
-                        {language === 'kn' ? 'ನೈಜ ಛಾಯಾಚಿತ್ರಗಳು ನಿಖರ ವರ್ಗೀಕರಣಕ್ಕೆ ಸಹಾಯಕ' : 'Genuine photos enable neural CLIP visual classification'}
+                      <div className="flex items-center gap-2">
+                        <h4 className="text-sm font-extrabold text-gov-navy">
+                          {language === 'kn' ? 'ಲೈವ್ ಕ್ಯಾಮೆರಾ' : 'Live Camera'}
+                        </h4>
+                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-red-100 text-gov-red">
+                          Live
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                        {language === 'kn'
+                          ? 'ನಿಮ್ಮ ಸಾಧನದ ಕ್ಯಾಮೆರಾ ಬಳಸಿ ನೇರವಾಗಿ ಸಮಸ್ಯೆಯ ಫೋಟೋ ತೆಗೆಯಿರಿ.'
+                          : 'Capture the civic issue directly using your device camera.'}
                       </p>
                     </div>
                   </div>
-                )}
+
+                  <button
+                    type="button"
+                    onClick={handleOpenLiveCamera}
+                    className="w-full py-2.5 px-4 rounded-xl bg-gov-navy hover:bg-gov-navy-light text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-2 border border-karnataka-gold/30"
+                  >
+                    <Camera className="w-4 h-4 text-karnataka-gold" />
+                    <span>{language === 'kn' ? 'ಲೈವ್ ಕ್ಯಾಮೆರಾ ತೆರೆಯಿರಿ' : 'Open Live Camera'}</span>
+                  </button>
+                </div>
+
+                {/* CARD 2: CHOOSE PHOTO */}
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDraggingOver(true);
+                  }}
+                  onDragLeave={() => setIsDraggingOver(false)}
+                  onDrop={handleDropPhoto}
+                  onClick={() => fileInputRef.current?.click()}
+                  className={`rounded-2xl border-2 border-dashed p-5 flex flex-col justify-between gap-4 cursor-pointer transition-all ${
+                    isDraggingOver
+                      ? 'border-gov-red bg-red-50/40 shadow-md scale-[1.01]'
+                      : 'border-gray-300 bg-gray-50/60 hover:border-gov-navy hover:bg-blue-50/20 hover:shadow-md'
+                  }`}
+                >
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-12 h-12 rounded-2xl bg-amber-50 text-gov-navy border border-karnataka-gold/60 flex items-center justify-center shrink-0 shadow-xs">
+                      <ImageIcon className="w-6 h-6 text-gov-red" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-extrabold text-gov-navy">
+                        {language === 'kn' ? 'ಫೋಟೋ ಆಯ್ಕೆಮಾಡಿ' : 'Choose Photo'}
+                      </h4>
+                      <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                        {language === 'kn'
+                          ? 'ನಿಮ್ಮ ಸಾಧನದ ಗ್ಯಾಲರಿಯಿಂದ ಅಸ್ತಿತ್ವದಲ್ಲಿರುವ ಫೋಟೋವನ್ನು ಅಪ್‌ಲೋಡ್ ಮಾಡಿ.'
+                          : 'Upload an existing photograph from your device.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      fileInputRef.current?.click();
+                    }}
+                    className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-gray-100 text-gov-navy font-bold text-xs border border-gray-300 shadow-xs transition flex items-center justify-center gap-2"
+                  >
+                    <Upload className="w-4 h-4 text-gov-red" />
+                    <span>{language === 'kn' ? 'ಗ್ಯಾಲರಿಯಿಂದ ಆಯ್ಕೆಮಾಡಿ' : 'Choose Existing Photo'}</span>
+                  </button>
+                </div>
               </div>
 
-              {/* AI Classification Live Result Card */}
+              {/* LIVE CAMERA VIEWPORT / CAPTURE PREVIEW / ERROR PANEL */}
+              {cameraMode !== 'idle' && (
+                <div className="rounded-2xl border-2 border-gov-navy bg-slate-950 text-white overflow-hidden shadow-xl animate-in fade-in duration-200">
+                  {/* Camera Header Bar */}
+                  <div className="px-4 py-3 bg-gov-navy flex items-center justify-between border-b border-white/10">
+                    <div className="flex items-center gap-2 text-xs font-bold">
+                      <span className={`w-2.5 h-2.5 rounded-full ${cameraMode === 'streaming' ? 'bg-red-500 animate-pulse' : 'bg-karnataka-gold'}`}></span>
+                      <span>
+                        {cameraMode === 'starting' && 'Initializing Device Camera...'}
+                        {cameraMode === 'streaming' && `Live Camera (${facingMode === 'environment' ? 'Rear Camera' : 'Front Camera'})`}
+                        {cameraMode === 'captured' && 'Captured Photo Preview'}
+                        {cameraMode === 'error' && 'Camera Unavailable'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {cameraMode === 'streaming' && (
+                        <button
+                          type="button"
+                          onClick={handleSwitchCamera}
+                          title={hasMultipleCameras ? 'Switch Front / Rear Camera' : 'Toggle Camera Facing Mode'}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5 transition"
+                        >
+                          <SwitchCamera className="w-3.5 h-3.5 text-karnataka-gold" />
+                          <span>Switch Lens</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleCloseCamera}
+                        className="p-1.5 rounded-lg bg-white/10 hover:bg-red-600/80 text-white transition"
+                        aria-label="Close camera"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Camera Body */}
+                  {cameraMode === 'starting' && (
+                    <div className="py-16 px-6 text-center space-y-3">
+                      <RefreshCw className="w-8 h-8 text-karnataka-gold animate-spin mx-auto" />
+                      <p className="text-sm font-bold">Requesting Camera Permission...</p>
+                      <p className="text-xs text-gray-300">Allow browser camera access when prompted.</p>
+                    </div>
+                  )}
+
+                  {cameraMode === 'streaming' && (
+                    <div className="relative bg-black">
+                      <video
+                        ref={videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="w-full max-h-[420px] object-contain mx-auto bg-black"
+                      />
+                      <div className="p-4 bg-slate-900/95 border-t border-white/10 flex flex-wrap items-center justify-center gap-3">
+                        <button
+                          type="button"
+                          onClick={handleCapturePhoto}
+                          className="px-6 py-2.5 rounded-xl bg-karnataka-red hover:bg-red-700 text-white font-extrabold text-xs shadow-lg flex items-center gap-2 border border-karnataka-gold/50 transition hover:scale-[1.02]"
+                        >
+                          <Camera className="w-4 h-4 text-karnataka-gold" />
+                          <span>Capture Photo</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCloseCamera}
+                          className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-gray-200 font-semibold text-xs transition"
+                        >
+                          Close Camera
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {cameraMode === 'captured' && pendingCapturePreview && (
+                    <div className="bg-black">
+                      <img
+                        src={pendingCapturePreview}
+                        alt="Captured civic issue preview"
+                        className="w-full max-h-[420px] object-contain mx-auto"
+                      />
+                      <div className="p-4 bg-slate-900/95 border-t border-white/10 flex flex-wrap items-center justify-center gap-3">
+                        <button
+                          type="button"
+                          onClick={handleRetakePhoto}
+                          className="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs flex items-center gap-2 border border-white/20 transition"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                          <span>Retake Photo</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleUseCapturedPhoto}
+                          className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-lg flex items-center gap-2 transition"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>Use This Photo</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {cameraMode === 'error' && cameraError && (
+                    <div className="p-6 text-center space-y-4 bg-slate-900">
+                      <div className="w-12 h-12 rounded-2xl bg-red-500/20 text-red-400 mx-auto flex items-center justify-center border border-red-500/40">
+                        <AlertCircle className="w-6 h-6" />
+                      </div>
+                      <div className="max-w-md mx-auto space-y-1">
+                        <h4 className="text-sm font-bold text-white">Camera Access Issue</h4>
+                        <p className="text-xs text-gray-300 leading-relaxed">{cameraError.message}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => startCameraStream(facingMode)}
+                          className="px-4 py-2 rounded-xl bg-karnataka-gold text-gov-navy font-bold text-xs flex items-center gap-1.5 hover:brightness-110 transition"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Retry Camera</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleCloseCamera();
+                            fileInputRef.current?.click();
+                          }}
+                          className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold text-xs flex items-center gap-1.5 transition"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Choose Existing Photo</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* SELECTED / CONFIRMED PHOTO PREVIEW (Retained until submitted or removed) */}
+              {imagePreview && (
+                <div className="rounded-2xl border border-gray-200 bg-gray-50/70 p-4 sm:p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gov-navy text-karnataka-gold text-[11px] font-bold">
+                        {imageSource === 'camera' ? <Camera className="w-3 h-3" /> : <ImageIcon className="w-3 h-3" />}
+                        <span>{imageSource === 'camera' ? 'Live Camera Photo Attached' : 'Uploaded Photo Attached'}</span>
+                      </span>
+                      {imageFile && (
+                        <span className="text-xs text-gray-500 font-medium truncate max-w-[220px]">
+                          {imageFile.name} ({Math.max(1, Math.round(imageFile.size / 1024))} KB)
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {imageSource === 'camera' && (
+                        <button
+                          type="button"
+                          onClick={handleOpenLiveCamera}
+                          className="px-3 py-1.5 rounded-lg bg-white hover:bg-gray-100 text-gov-navy border border-gray-300 text-xs font-bold flex items-center gap-1.5 transition"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Retake with Camera</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-gray-100 text-gov-navy border border-gray-300 text-xs font-bold flex items-center gap-1.5 transition"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Replace Photo</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRemovePhoto}
+                        className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold flex items-center gap-1.5 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="bg-white rounded-xl p-2 border border-gray-200 flex justify-center">
+                    <img
+                      src={imagePreview}
+                      alt="Attached civic grievance evidence"
+                      className="max-h-72 rounded-lg object-contain"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* AI ANALYSIS LOADING ANIMATION */}
               {aiAnalyzing && (
-                <div className="bg-indigo-50/80 border border-indigo-200 rounded-xl p-4 flex items-center gap-3 animate-pulse">
-                  <div className="w-8 h-8 rounded-lg bg-gov-navy text-karnataka-gold flex items-center justify-center shrink-0">
+                <div className="bg-indigo-50/90 border border-indigo-200 rounded-xl p-4 flex items-center gap-3.5 animate-pulse">
+                  <div className="w-9 h-9 rounded-xl bg-gov-navy text-karnataka-gold flex items-center justify-center shrink-0">
                     <BrainCircuit className="w-5 h-5 animate-spin" />
                   </div>
                   <div>
-                    <p className="text-xs font-bold text-gov-navy">
-                      {language === 'kn' ? 'ಎಐ ಚಿತ್ರ ವಿಶ್ಲೇಷಣೆ ಪ್ರಗತಿಯಲ್ಲಿದೆ...' : 'AI Visual Recognition in Progress...'}
+                    <p className="text-xs font-extrabold text-gov-navy">
+                      {language === 'kn' ? 'ಎಐ ಚಿತ್ರ ವಿಶ್ಲೇಷಣೆ ಪ್ರಗತಿಯಲ್ಲಿದೆ...' : 'Analyzing Image with CLIP ViT-B/32 AI...'}
                     </p>
                     <p className="text-[11px] text-gray-600">
-                      Zero-shot neural classification with pretrained CLIP ViT-B/32.
+                      Inspecting actual visual features to identify the civic issue category and confidence score.
                     </p>
                   </div>
                 </div>
               )}
 
+              {/* AI CLASSIFICATION RESULT / LOW CONFIDENCE / ERROR HANDLING */}
               {aiResult && !aiAnalyzing && (
-                aiResult.offline ? (
-                  <div className="bg-gray-50 border border-gray-300 rounded-2xl p-4 sm:p-5 flex items-start gap-3">
-                    <Info className="w-5 h-5 text-gray-500 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <span className="text-xs font-bold text-gray-800">
-                        {language === 'kn' ? 'ಎಐ ಸರ್ವೀಸ್ ಆಫ್‌ಲೈನ್' : 'AI Microservice Offline'}
-                      </span>
-                      <p className="text-xs text-gray-600 leading-relaxed">
-                        {language === 'kn'
-                          ? 'ಎಐ ಇಮೇಜ್ ಸರ್ವರ್ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ. ನೀವು ಕೆಳಗಿನ ಪಟ್ಟಿಯಿಂದ ನೇರವಾಗಿ ವರ್ಗವನ್ನು ಆಯ್ಕೆ ಮಾಡಬಹುದು.'
-                          : 'The neural inference service is currently offline. You may proceed normally by selecting the category manually below.'}
-                      </p>
+                aiResult.error ? (
+                  <div className="bg-red-50/80 border border-red-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <span className="text-xs font-extrabold text-red-900">
+                          {aiResult.offline ? 'AI Classification Service Offline' : 'AI Classification Failed'}
+                        </span>
+                        <p className="text-xs text-red-800 leading-relaxed">
+                          {aiResult.message}
+                        </p>
+                      </div>
                     </div>
+
+                    {imageFile && (
+                      <button
+                        type="button"
+                        onClick={() => runAiClassification(imageFile)}
+                        className="px-3.5 py-2 rounded-xl bg-white hover:bg-red-100 text-red-800 border border-red-300 text-xs font-bold flex items-center gap-1.5 shrink-0 self-start sm:self-auto transition"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry AI Analysis</span>
+                      </button>
+                    )}
                   </div>
-                ) : aiResult.uncertain || aiResult.predicted_category === "Other / Uncertain" ? (
+                ) : aiResult.uncertain || aiResult.classification_status !== 'confident' ? (
                   <div className="bg-amber-50/90 border border-amber-300 rounded-2xl p-4 sm:p-5 space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-start gap-2.5">
@@ -665,14 +1443,14 @@ export const ReportIssuePage = () => {
                         </div>
                         <div>
                           <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider">
-                            AI Detection Notice • {aiResult.model || "CLIP Zero-Shot Transformer"}
+                            {aiResult.model || 'CLIP ViT-B/32'} • Status: Low Confidence / Uncertain
                           </span>
                           <div className="flex items-center gap-2 mt-0.5">
-                            <span className="text-base font-extrabold text-amber-950">
-                              Other / Uncertain
+                            <span className="text-sm font-extrabold text-amber-950">
+                              {getCategoryDisplayLabel(aiResult.predicted_category, language)}
                             </span>
                             <span className="text-xs font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full border border-amber-200">
-                              {Math.round(aiResult.confidence * 100)}% Match
+                              {aiResult.confidence_percent ?? Math.round(aiResult.confidence * 100)}% Confidence
                             </span>
                           </div>
                         </div>
@@ -684,53 +1462,67 @@ export const ReportIssuePage = () => {
                         className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition flex items-center gap-1.5 self-start sm:self-auto"
                       >
                         <Check className="w-3.5 h-3.5" />
-                        <span>Confirm as Other</span>
+                        <span>Use Other Civic Issues</span>
                       </button>
                     </div>
 
-                    <p className="text-xs text-amber-900 bg-amber-100/70 p-2.5 rounded-xl border border-amber-200/80 leading-relaxed">
-                      {aiResult.uncertainty_message || "The visual content does not strongly indicate a known civic infrastructure defect. Please verify or manually select the category below."}
+                    <p className="text-xs font-semibold text-amber-950 bg-amber-100/80 p-3 rounded-xl border border-amber-200 leading-relaxed">
+                      {aiResult.uncertainty_message || LOW_CONFIDENCE_PROMPT}
                     </p>
                   </div>
                 ) : (
                   <div className="bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-2xl p-4 sm:p-5 space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-gov-navy text-karnataka-gold flex items-center justify-center shrink-0 shadow-sm">
+                        <div className="w-9 h-9 rounded-xl bg-gov-navy text-karnataka-gold flex items-center justify-center shrink-0 shadow-sm">
                           <Sparkles className="w-4 h-4" />
                         </div>
                         <div>
                           <span className="text-[10px] font-bold text-gov-navy uppercase tracking-wider">
-                            AI Model Prediction ({aiResult.model || "CLIP ViT-B/32"})
+                            {aiResult.model || 'CLIP ViT-B/32'} • Status: Confident Prediction
                           </span>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2 mt-0.5">
                             <span className="text-base font-extrabold text-gov-navy">
-                              {aiResult.predicted_category}
+                              {getCategoryDisplayLabel(aiResult.predicted_category, language)}
                             </span>
-                            <span className="text-xs font-bold text-gov-navy bg-white px-2 py-0.5 rounded-full border border-blue-300">
-                              {Math.round(aiResult.confidence * 100)}% Confidence
+                            <span className="text-xs font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full border border-emerald-200">
+                              {aiResult.confidence_percent ?? Math.round(aiResult.confidence * 100)}% Confidence
                             </span>
                           </div>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleConfirmAiCategory}
-                          className="px-3.5 py-1.5 rounded-xl bg-gov-navy hover:bg-gov-navy-light text-white text-xs font-bold shadow-sm transition flex items-center gap-1.5 border border-karnataka-gold/40"
-                        >
-                          <Check className="w-3.5 h-3.5 text-karnataka-gold" />
-                          <span>Accept AI Suggestion</span>
-                        </button>
+                        {manualOverrideActive ? (
+                          <span className="text-[11px] font-bold text-amber-800 bg-amber-100 px-2.5 py-1 rounded-lg border border-amber-300 flex items-center gap-1">
+                            <Sliders className="w-3 h-3" />
+                            <span>Manually Adjusted</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleConfirmAiCategory}
+                            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold shadow-sm transition flex items-center gap-1.5 border ${
+                              aiAccepted
+                                ? 'bg-emerald-600 text-white border-emerald-700'
+                                : 'bg-gov-navy hover:bg-gov-navy-light text-white border-karnataka-gold/40'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5 text-karnataka-gold" />
+                            <span>{aiAccepted ? 'AI Category Applied' : 'Accept AI Suggestion'}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
+                    <p className="text-[11px] text-gray-600">
+                      You can review or manually correct the selected category in the form section below before submitting.
+                    </p>
                   </div>
                 )
               )}
             </div>
 
-            {/* PRE-SUBMISSION DUPLICATE WARNING MODAL / CARD (Phase 4 Requirement) */}
+            {/* PRE-SUBMISSION DUPLICATE WARNING */}
             {duplicateCheckResult && duplicateCheckResult.is_duplicate && !dismissDuplicateWarning && (
               <div className="bg-gradient-to-br from-amber-50 to-orange-50 border-2 border-amber-400 rounded-2xl p-6 shadow-md space-y-4 animate-in fade-in">
                 <div className="flex items-start gap-3">
@@ -748,8 +1540,8 @@ export const ReportIssuePage = () => {
                     </div>
 
                     <h4 className="text-base font-extrabold text-amber-950 mt-1">
-                      {language === 'kn' 
-                        ? 'ಈ ಪ್ರದೇಶದಲ್ಲಿ ಇದೇ ರೀತಿಯ ಸಮಸ್ಯೆಯನ್ನು ಈಗಾಗಲೇ ವರದಿ ಮಾಡಲಾಗಿದೆ.' 
+                      {language === 'kn'
+                        ? 'ಈ ಪ್ರದೇಶದಲ್ಲಿ ಇದೇ ರೀತಿಯ ಸಮಸ್ಯೆಯನ್ನು ಈಗಾಗಲೇ ವರದಿ ಮಾಡಲಾಗಿದೆ.'
                         : 'An issue similar to yours may already have been reported in this area.'}
                     </h4>
 
@@ -759,7 +1551,6 @@ export const ReportIssuePage = () => {
                   </div>
                 </div>
 
-                {/* Matched Issue Box */}
                 {duplicateCheckResult.matched_parent_issue && (
                   <div className="bg-white rounded-xl p-4 border border-amber-300 space-y-2">
                     <div className="flex items-center justify-between">
@@ -786,7 +1577,6 @@ export const ReportIssuePage = () => {
                   </div>
                 )}
 
-                {/* Actions: Endorse existing vs Proceed with distinct */}
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-2">
                   <button
                     type="button"
@@ -813,7 +1603,9 @@ export const ReportIssuePage = () => {
               </div>
             )}
 
-            {/* Section 2: Issue Details */}
+            {/* =============================================================== */}
+            {/* SECTION 2: COMPLAINT PARTICULARS & CATEGORY VERIFICATION        */}
+            {/* =============================================================== */}
             <div className="bg-white rounded-2xl p-6 sm:p-7 border border-gray-200 shadow-sm space-y-5">
               <h3 className="text-base font-bold text-gov-navy flex items-center gap-2">
                 <Building2 className="w-5 h-5 text-gov-red" />
@@ -839,43 +1631,43 @@ export const ReportIssuePage = () => {
                 />
               </div>
 
-              {/* Category Selection */}
+              {/* Category Selection (Verify AI suggestion or Correct Manually) */}
               <div>
-                <div className="flex justify-between items-center mb-1.5">
+                <div className="flex flex-wrap justify-between items-center gap-2 mb-1.5">
                   <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider">
-                    {language === 'kn' ? 'ಸಮಸ್ಯೆಯ ವರ್ಗ *' : 'Grievance Category *'}
+                    {language === 'kn' ? 'ಸಮಸ್ಯೆಯ ವರ್ಗ *' : 'Grievance Category * (Verify or Select Manually)'}
                   </label>
                   {category && (
                     <span className="text-xs font-semibold text-gov-red">
-                      Selected: {category}
+                      Selected: {getCategoryDisplayLabel(category, language)}
                     </span>
                   )}
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {CATEGORIES.map((cat) => (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                  {CATEGORY_OPTIONS.map((cat) => (
                     <button
-                      key={cat}
+                      key={cat.value}
                       type="button"
-                      onClick={() => setCategory(cat)}
-                      className={`px-3 py-2.5 rounded-xl text-xs font-bold border transition-all text-left flex items-center justify-between ${
-                        category === cat
+                      onClick={() => handleManualCategorySelect(cat.value)}
+                      className={`px-3.5 py-2.5 rounded-xl text-xs font-bold border transition-all text-left flex items-center justify-between gap-2 ${
+                        category === cat.value
                           ? 'bg-gov-navy text-white border-gov-navy shadow-sm'
                           : 'bg-gray-50 text-gray-700 border-gray-200 hover:border-gray-300 hover:bg-gray-100'
                       }`}
                     >
-                      <span>{cat}</span>
-                      {category === cat && <Check className="w-4 h-4 text-karnataka-gold" />}
+                      <span>{language === 'kn' ? cat.knLabel : cat.label}</span>
+                      {category === cat.value && <Check className="w-4 h-4 text-karnataka-gold shrink-0" />}
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Department Auto-Routing preview */}
+              {/* Department Auto-Routing Preview */}
               {departmentInfo && (
-                <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 flex items-center justify-between text-xs">
+                <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
+                    <span className="w-2.5 h-2.5 rounded-full bg-blue-600 shrink-0"></span>
                     <div>
                       <span className="font-bold text-gov-navy">
                         {language === 'kn' ? 'ಸ್ವಯಂಚಾಲಿತ ಇಲಾಖೆ ಹಂಚಿಕೆ:' : 'Assigned Karnataka Department:'}
@@ -883,8 +1675,8 @@ export const ReportIssuePage = () => {
                       <span className="text-gray-700 ml-1.5 font-medium">{departmentInfo.name}</span>
                     </div>
                   </div>
-                  <div className="text-gray-500 font-mono text-[11px]">
-                    SLA: {departmentInfo.sla_hours} hrs
+                  <div className="text-gray-600 font-mono text-[11px] shrink-0">
+                    SLA: {departmentInfo.slaHours || 48} hrs
                   </div>
                 </div>
               )}
@@ -909,29 +1701,108 @@ export const ReportIssuePage = () => {
               </div>
             </div>
 
-            {/* Section 3: Location & Geotagging with Ward Councillor Identification */}
+            {/* =============================================================== */}
+            {/* SECTION 3: INDEPENDENT LIVE GPS LOCATION & WARD COUNCILLOR       */}
+            {/* =============================================================== */}
             <div className="bg-white rounded-2xl p-6 sm:p-7 border border-gray-200 shadow-sm space-y-5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h3 className="text-base font-bold text-gov-navy flex items-center gap-2">
                     <MapPin className="w-5 h-5 text-gov-red" />
-                    <span>{language === 'kn' ? 'ಸ್ಥಳ ಮತ್ತು ವಾರ್ಡ್ ವಿವರ' : 'Location & GPS Ward Identification'}</span>
+                    <span>{language === 'kn' ? 'ಲೈವ್ ಜಿಪಿಎಸ್ ಸ್ಥಳ ಮತ್ತು ವಾರ್ಡ್ ವಿವರ' : 'Live GPS Location & Ward Identification'}</span>
                   </h3>
                   <p className="text-xs text-gray-500 mt-0.5">
-                    {language === 'kn' ? 'ಶಿವಮೊಗ್ಗ ಮಹಾನಗರ ಪಾಲಿಕೆ ವ್ಯಾಪ್ತಿ' : 'Shivamogga City Corporation jurisdiction with automated councillor mapping.'}
+                    {language === 'kn'
+                      ? 'ಶಿವಮೊಗ್ಗ ಮಹಾನಗರ ಪಾಲಿಕೆ ವ್ಯಾಪ್ತಿ'
+                      : 'Independent browser Geolocation retrieval with accuracy, timestamp, and councillor mapping.'}
                   </p>
                 </div>
 
                 <button
                   type="button"
-                  onClick={handleDetectLocation}
-                  disabled={geoLocating}
-                  className="px-3.5 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-gov-navy border border-blue-200 text-xs font-bold transition flex items-center gap-1.5"
+                  onClick={() => detectCurrentGpsLocation({ isUserRetry: true })}
+                  disabled={gpsStatus === 'detecting'}
+                  className="px-4 py-2 rounded-xl bg-gov-navy hover:bg-gov-navy-light text-white border border-karnataka-gold/40 text-xs font-bold transition flex items-center gap-2 self-start sm:self-auto shadow-xs disabled:opacity-60"
                 >
-                  <MapPin className={`w-3.5 h-3.5 text-gov-red ${geoLocating ? 'animate-bounce' : ''}`} />
-                  <span>{geoLocating ? 'Detecting...' : (language === 'kn' ? 'ಜಿಪಿಎಸ್ ಪತ್ತೆ (Detect GPS)' : 'Detect GPS Ward')}</span>
+                  <Crosshair className={`w-4 h-4 text-karnataka-gold ${gpsStatus === 'detecting' ? 'animate-spin' : ''}`} />
+                  <span>
+                    {gpsStatus === 'detecting'
+                      ? 'Locating GPS...'
+                      : latitude !== null
+                      ? 'Refresh GPS Location'
+                      : (language === 'kn' ? 'ನನ್ನ ಪ್ರಸ್ತುತ ಸ್ಥಳ ಪಡೆಯಿರಿ' : 'Get My Current Location')}
+                  </span>
                 </button>
               </div>
+
+              {/* GPS Status Indicator Box */}
+              {gpsStatus === 'locked' && latitude !== null && longitude !== null ? (
+                <div className="bg-emerald-50/80 border border-emerald-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1 text-xs">
+                    <div className="flex items-center gap-2 font-extrabold text-emerald-900">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>Live GPS Location Locked</span>
+                      {locationAccuracy !== null && (
+                        <span className="font-mono text-[11px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-200">
+                          Accuracy: ±{locationAccuracy}m
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-mono text-gray-800 font-semibold">
+                      Lat: {latitude}° N &nbsp;|&nbsp; Lng: {longitude}° E
+                      {detectedWardInfo?.match_type === 'exact_bounds' ? ' (Verified Ward Boundary)' : ''}
+                    </p>
+                    {gpsTimestamp && (
+                      <p className="text-[11px] text-gray-600 flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        <span>Captured: {new Date(gpsTimestamp).toLocaleString('en-IN')}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <a
+                    href={`https://www.google.com/maps?q=${latitude},${longitude}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3.5 py-2 rounded-xl bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-xs flex items-center gap-1.5 self-start sm:self-auto shrink-0 transition"
+                  >
+                    <span>Preview on Map</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              ) : gpsStatus === 'detecting' ? (
+                <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-4 flex items-center gap-3 text-xs text-gov-navy">
+                  <RefreshCw className="w-4 h-4 animate-spin text-gov-red shrink-0" />
+                  <span className="font-semibold">Requesting device GPS location permission & satellite coordinates...</span>
+                </div>
+              ) : (gpsStatus === 'denied' || gpsStatus === 'unavailable' || gpsStatus === 'timeout' || gpsStatus === 'unsupported') ? (
+                <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-bold text-amber-950">
+                        {gpsStatus === 'denied' ? 'GPS Location Permission Denied' : 'GPS Location Not Available'}
+                      </p>
+                      <p className="text-amber-900 leading-relaxed">{gpsError}</p>
+                    </div>
+                  </div>
+
+                  {gpsStatus !== 'unsupported' && (
+                    <button
+                      type="button"
+                      onClick={() => detectCurrentGpsLocation({ isUserRetry: true })}
+                      className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center gap-1.5 shrink-0 self-start sm:self-auto transition"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry GPS</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-xs text-gray-600">
+                  Click <strong>"Get My Current Location"</strong> to attach live GPS coordinates and accuracy to this grievance.
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* Municipal Ward Selector */}
@@ -966,31 +1837,7 @@ export const ReportIssuePage = () => {
                 </div>
               </div>
 
-              {/* Coordinates Preview */}
-              <div className="bg-gray-50 p-3 rounded-xl border border-gray-200 text-xs flex flex-col sm:flex-row justify-between sm:items-center gap-2">
-                <span className="text-gray-600 font-medium">
-                  {latitude && longitude ? (
-                    <span className="text-gov-navy font-bold">
-                      GPS Geotagged: {latitude}° N, {longitude}° E {detectedWardInfo?.match_type === 'exact_bounds' ? '(Verified Ward Boundary)' : ''}
-                    </span>
-                  ) : (
-                    <span>Click "Detect GPS Ward" to attach exact satellite coordinates to this grievance.</span>
-                  )}
-                </span>
-                {latitude && longitude && (
-                  <a
-                    href={`https://www.google.com/maps?q=${latitude},${longitude}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-gov-red hover:underline font-semibold flex items-center gap-1"
-                  >
-                    <span>Preview on Map</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
-              </div>
-
-              {/* Dedicated Section: Your Ward Representative (Prompt Requirement 3.B) */}
+              {/* Dedicated Section: Your Ward Representative */}
               {detectedWardInfo && detectedWardInfo.councillor ? (
                 <div className="bg-gradient-to-br from-amber-50/90 to-yellow-50/70 border-2 border-karnataka-gold/70 rounded-2xl p-5 shadow-xs space-y-3 animate-in fade-in">
                   <div className="flex items-center justify-between border-b border-amber-200/80 pb-2">
@@ -1006,9 +1853,9 @@ export const ReportIssuePage = () => {
                   </div>
 
                   <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
-                    <img 
-                      src={detectedWardInfo.councillor.photo_url} 
-                      alt={detectedWardInfo.councillor.name} 
+                    <img
+                      src={detectedWardInfo.councillor.photo_url}
+                      alt={detectedWardInfo.councillor.name}
                       className="w-14 h-14 rounded-2xl object-cover border-2 border-karnataka-gold shadow-sm shrink-0"
                     />
 
@@ -1033,7 +1880,7 @@ export const ReportIssuePage = () => {
                   <div className="p-2.5 rounded-xl bg-white/80 border border-amber-200 text-[11px] text-gray-700 flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4 text-gov-red shrink-0" />
                     <span>
-                      "Your complaint will be routed to the concerned department and the authorized representative responsible for your ward."
+                      Your complaint will be routed to the concerned department and the authorized representative responsible for your ward.
                     </span>
                   </div>
                 </div>
@@ -1055,16 +1902,16 @@ export const ReportIssuePage = () => {
                   <>
                     <RefreshCw className="w-5 h-5 animate-spin text-karnataka-gold" />
                     <span>
-                      {language === 'kn' 
-                        ? 'ದೂರನ್ನು ಮಹಾನಗರ ಪಾಲಿಕೆಯಲ್ಲಿ ದಾಖಲಿಸಲಾಗುತ್ತಿದೆ...' 
+                      {language === 'kn'
+                        ? 'ದೂರನ್ನು ಮಹಾನಗರ ಪಾಲಿಕೆಯಲ್ಲಿ ದಾಖಲಿಸಲಾಗುತ್ತಿದೆ...'
                         : 'Registering Grievance with Shivamogga Municipal Corporation...'}
                     </span>
                   </>
                 ) : (
                   <>
                     <span>
-                      {language === 'kn' 
-                        ? 'ದೂರನ್ನು ಮಹಾನಗರ ಪಾಲಿಕೆಗೆ ಸಲ್ಲಿಸಿ' 
+                      {language === 'kn'
+                        ? 'ದೂರನ್ನು ಮಹಾನಗರ ಪಾಲಿಕೆಗೆ ಸಲ್ಲಿಸಿ'
                         : 'Submit Grievance to Municipal Authorities'}
                     </span>
                     <ArrowRight className="w-5 h-5 text-karnataka-gold" />
@@ -1082,4 +1929,5 @@ export const ReportIssuePage = () => {
     </div>
   );
 };
+
 export default ReportIssuePage;

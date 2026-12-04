@@ -4,20 +4,87 @@
  * Model: Pretrained Zero-Shot CLIP Vision Transformer & Conversational Engine.
  */
 
-const AI_SERVICE_URL = import.meta.env.VITE_AI_SERVICE_URL || 'http://localhost:8000';
+const rawAiApiUrl = import.meta.env.VITE_AI_API_URL || import.meta.env.VITE_AI_SERVICE_URL;
+const AI_SERVICE_URL = (
+  rawAiApiUrl ||
+  (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '')
+).replace(/\/+$/, '');
 
 /**
- * Classifies an uploaded civic grievance photo by sending it to the FastAPI microservice.
- * If the service is unreachable or errors, it returns a clean offline status so the citizen
- * can continue and select the category manually without crashing or receiving fabricated heuristics.
+ * Checks whether the FastAPI AI backend and CLIP ViT-B/32 model are online and ready.
+ */
+export const checkAiHealth = async () => {
+  if (!AI_SERVICE_URL) {
+    return {
+      online: false,
+      model_loaded: false,
+      status: 'unconfigured',
+      error: 'VITE_AI_API_URL is not configured for production deployment.'
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const response = await fetch(`${AI_SERVICE_URL}/health`, {
+      method: 'GET',
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      return { online: false, model_loaded: false, status: 'error', error: `HTTP ${response.status}` };
+    }
+
+    const data = await response.json();
+    const loaded = Boolean(data.model_loaded ?? data.model_available);
+    return {
+      online: true,
+      model_loaded: loaded,
+      version: data.version || null,
+      status: data.status || (loaded ? 'healthy' : 'degraded'),
+      engine: data.engine || 'CLIP-ViT-B/32-ZeroShot',
+      confidence_threshold: data.confidence_threshold ?? 0.35,
+      error: data.error || null
+    };
+  } catch (error) {
+    return {
+      online: false,
+      model_loaded: false,
+      status: 'offline',
+      error: error.name === 'AbortError' ? 'Health check timed out.' : error.message
+    };
+  }
+};
+
+/**
+ * Classifies an uploaded or camera-captured civic grievance photo by sending it to the FastAPI /classify endpoint.
+ * Never fabricates or returns random categories on error or offline state.
  */
 export const classifyCivicImage = async (file) => {
+  if (!AI_SERVICE_URL) {
+    return {
+      success: false,
+      offline: true,
+      message: 'AI microservice URL (VITE_AI_API_URL) is not configured. Please select the category manually.'
+    };
+  }
+
+  if (!file) {
+    return {
+      success: false,
+      offline: false,
+      message: 'No image file provided for classification.'
+    };
+  }
+
   try {
     const formData = new FormData();
-    formData.append('file', file);
+    const safeFilename = file.name || `civic-capture-${Date.now()}.jpg`;
+    formData.append('file', file, safeFilename);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000); // 12s timeout for neural inference
+    const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout for CPU neural inference
 
     const response = await fetch(`${AI_SERVICE_URL}/classify`, {
       method: 'POST',
@@ -29,34 +96,53 @@ export const classifyCivicImage = async (file) => {
 
     if (response.ok) {
       const data = await response.json();
+      if (!data || !data.predicted_category) {
+        return {
+          success: false,
+          offline: false,
+          message: 'AI service returned an unexpected response format.'
+        };
+      }
+      const isUncertain = Boolean(data.uncertain || data.classification_status !== 'confident');
       return {
         success: true,
         predicted_category: data.predicted_category,
-        confidence: data.confidence,
-        uncertain: data.uncertain || false,
-        uncertainty_message: data.uncertainty_message || null,
-        model: data.model || "CLIP Zero-Shot Vision Transformer",
+        category_label: data.category_label || data.predicted_category,
+        confidence: typeof data.confidence === 'number' ? data.confidence : 0,
+        confidence_percent: typeof data.confidence_percent === 'number'
+          ? data.confidence_percent
+          : Math.round((data.confidence || 0) * 100),
+        classification_status: data.classification_status || (isUncertain ? 'low_confidence' : 'confident'),
+        uncertain: isUncertain,
+        uncertainty_message: data.uncertainty_message || (isUncertain ? 'AI could not confidently identify this issue. Please select the category manually.' : null),
+        inference_ms: data.inference_ms ?? null,
+        model: data.model || 'CLIP ViT-B/32 Zero-Shot Transformer',
         all_scores: data.all_scores || {}
       };
     } else {
-      let errDetail = "AI Service returned an error.";
+      let errDetail = `AI classification failed (HTTP ${response.status}).`;
       try {
         const errJson = await response.json();
         if (errJson.detail) errDetail = errJson.detail;
       } catch (_) {}
-      console.warn("AI Service response error:", errDetail);
+      console.warn("AI Service response error:", response.status, errDetail);
       return {
         success: false,
         offline: false,
+        statusCode: response.status,
         message: errDetail
       };
     }
   } catch (error) {
-    console.info("AI Classification microservice unreachable at port 8000:", error.message);
+    const isTimeout = error.name === 'AbortError';
+    console.warn("AI Classification request error:", error.message);
     return {
       success: false,
-      offline: true,
-      message: "AI Classification service is currently offline. Please manually select the category."
+      offline: !isTimeout,
+      timedOut: isTimeout,
+      message: isTimeout
+        ? 'AI image analysis timed out. Please retry or select the category manually.'
+        : 'AI classification microservice is unreachable at port 8000. Please start the AI service or select the category manually.'
     };
   }
 };

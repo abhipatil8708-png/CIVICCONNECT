@@ -77,16 +77,28 @@ CREATE TABLE IF NOT EXISTS public.complaints (
     location_name TEXT NOT NULL,
     latitude DOUBLE PRECISION,
     longitude DOUBLE PRECISION,
+    location_accuracy DOUBLE PRECISION,
+    gps_captured_at TIMESTAMPTZ,
+    image_source TEXT DEFAULT 'upload',
     status TEXT NOT NULL DEFAULT 'Pending' CHECK (
         status IN ('Pending', 'In Progress', 'Resolved')
     ),
     ai_predicted_category TEXT,
     ai_confidence DOUBLE PRECISION,
+    ai_classification_status TEXT,
+    is_category_corrected BOOLEAN DEFAULT FALSE,
     admin_remarks TEXT,
     supports_count INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL,
     updated_at TIMESTAMPTZ DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
 );
+
+-- Safe idempotent column additions for existing deployments
+ALTER TABLE public.complaints ADD COLUMN IF NOT EXISTS location_accuracy DOUBLE PRECISION;
+ALTER TABLE public.complaints ADD COLUMN IF NOT EXISTS gps_captured_at TIMESTAMPTZ;
+ALTER TABLE public.complaints ADD COLUMN IF NOT EXISTS image_source TEXT DEFAULT 'upload';
+ALTER TABLE public.complaints ADD COLUMN IF NOT EXISTS ai_classification_status TEXT;
+ALTER TABLE public.complaints ADD COLUMN IF NOT EXISTS is_category_corrected BOOLEAN DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_complaints_citizen ON public.complaints(citizen_id);
 CREATE INDEX IF NOT EXISTS idx_complaints_parent ON public.complaints(parent_issue_id);

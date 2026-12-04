@@ -134,7 +134,15 @@ export function generateComplaintPDF(complaint) {
   }
   renderRow('Location / Landmark:', complaint.location_name || 'Shivamogga Ward Area');
   if (complaint.latitude && complaint.longitude) {
-    renderRow('Geotagged Coordinates:', `${complaint.latitude}° N, ${complaint.longitude}° E (GPS Verified)`);
+    const accText = complaint.location_accuracy ? ` (±${Math.round(complaint.location_accuracy)}m accuracy)` : '';
+    renderRow('Geotagged Coordinates:', `${complaint.latitude}° N, ${complaint.longitude}° E${accText}`);
+  }
+  if (complaint.gps_captured_at) {
+    renderRow('GPS Timestamp:', new Date(complaint.gps_captured_at).toLocaleString('en-IN'));
+  }
+  if (complaint.ai_predicted_category) {
+    const confPct = typeof complaint.ai_confidence === 'number' ? ` (${Math.round(complaint.ai_confidence * 100)}% confidence)` : '';
+    renderRow('AI Vision Assessment:', `${complaint.ai_predicted_category}${confPct}`);
   }
   renderRow('Municipal Ward:', complaint.ward_name || complaint.location_name?.split(',').pop()?.trim() || 'Ward 12, Shivamogga');
   renderRow('Ward Councillor:', complaint.councillor_name || 'Ward Elected Representative (Notified)');

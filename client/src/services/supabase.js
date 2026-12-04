@@ -468,23 +468,26 @@ export const checkDuplicateComplaints = (candidate, excludeId = null) => {
   const parentIssues = getParentIssues();
   const matches = [];
 
-  const candidateLat = candidate.latitude || 13.9299;
-  const candidateLon = candidate.longitude || 75.5681;
+  const hasCandidateCoords = candidate.latitude != null && candidate.longitude != null;
+  const candidateLat = candidate.latitude;
+  const candidateLon = candidate.longitude;
   const candidateText = `${candidate.title || ''} ${candidate.description || ''} ${candidate.location_name || ''}`;
 
   allComplaints.forEach((existing) => {
     if (excludeId && existing.id === excludeId) return;
 
-    // 1. Geographic Proximity Score
-    const distMeters = calculateDistanceMeters(
-      candidateLat, candidateLon,
-      existing.latitude, existing.longitude
-    );
+    // 1. Geographic Proximity Score (only when real GPS coordinates exist; never fabricate)
+    const hasBothCoords = hasCandidateCoords && existing.latitude != null && existing.longitude != null;
+    const distMeters = hasBothCoords
+      ? calculateDistanceMeters(candidateLat, candidateLon, existing.latitude, existing.longitude)
+      : null;
     let geoScore = 0;
-    if (distMeters <= 150) geoScore = 1.0;
-    else if (distMeters <= 400) geoScore = 0.85;
-    else if (distMeters <= 800) geoScore = 0.60;
-    else if (distMeters <= 1500) geoScore = 0.30;
+    if (distMeters !== null) {
+      if (distMeters <= 150) geoScore = 1.0;
+      else if (distMeters <= 400) geoScore = 0.85;
+      else if (distMeters <= 800) geoScore = 0.60;
+      else if (distMeters <= 1500) geoScore = 0.30;
+    }
 
     // 2. Category Match Score
     const sameCategory = candidate.category && existing.category && candidate.category === existing.category;
@@ -505,11 +508,11 @@ export const checkDuplicateComplaints = (candidate, excludeId = null) => {
     const compositeScore = Math.round((geoScore * 0.40 + catScore * 0.25 + textScore * 0.25 + locScore * 0.10) * 100);
 
     // If similarity >= 55% or (same category and within 250m)
-    if (compositeScore >= 55 || (sameCategory && distMeters <= 250)) {
+    if (compositeScore >= 55 || (sameCategory && distMeters !== null && distMeters <= 250)) {
       const matchReasons = [];
       if (sameCategory) matchReasons.push(`Identical Category: ${candidate.category}`);
-      if (distMeters <= 250) matchReasons.push(`Immediate Vicinity (${distMeters} meters away)`);
-      else if (distMeters <= 800) matchReasons.push(`Nearby Ward Location (${distMeters}m)`);
+      if (distMeters !== null && distMeters <= 250) matchReasons.push(`Immediate Vicinity (${distMeters} meters away)`);
+      else if (distMeters !== null && distMeters <= 800) matchReasons.push(`Nearby Ward Location (${distMeters}m)`);
       if (textScore >= 0.3) matchReasons.push(`Similar Issue Description (${Math.round(textScore * 100)}% keyword match)`);
 
       matches.push({

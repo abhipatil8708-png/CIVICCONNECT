@@ -416,9 +416,11 @@ export const TrackComplaintPage = () => {
                         <Sparkles className="w-3.5 h-3.5 text-karnataka-gold" />
                         <span>AI Visual Classification</span>
                       </span>
-                      <span className="text-gov-navy font-mono">
-                        {Math.round((complaint.ai_confidence || 0.88) * 100)}% match
-                      </span>
+                      {typeof complaint.ai_confidence === 'number' && (
+                        <span className="text-gov-navy font-mono">
+                          {Math.round(complaint.ai_confidence * 100)}% match
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-gray-600">
                       Evaluated as <strong>{complaint.ai_predicted_category}</strong> with pretrained CLIP neural model.

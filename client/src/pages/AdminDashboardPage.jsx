@@ -759,9 +759,11 @@ export const AdminDashboardPage = () => {
                       <p className="font-bold text-gov-navy">AI Neural Prediction</p>
                       <p className="text-[11px] text-gray-600">Category: {selectedComplaint.ai_predicted_category}</p>
                     </div>
-                    <span className="font-bold text-gov-navy bg-white px-2 py-1 rounded shadow-xs border border-blue-200">
-                      {Math.round((selectedComplaint.ai_confidence || 0.9) * 100)}% Match
-                    </span>
+                    {typeof selectedComplaint.ai_confidence === 'number' && (
+                      <span className="font-bold text-gov-navy bg-white px-2 py-1 rounded shadow-xs border border-blue-200">
+                        {Math.round(selectedComplaint.ai_confidence * 100)}% Match
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
